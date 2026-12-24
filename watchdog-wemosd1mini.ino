@@ -2,18 +2,23 @@
 #include <ESP8266WebServer.h>
 #include <EEPROM.h>
 #include <ArduinoOTA.h>
+#include <time.h>
 
 #define RELAY_PIN       D1
 #define EEPROM_SIZE     200
 #define MAX_LOGS        80
 #define WIFI_TIMEOUT_MS 30000  // 30 detik timeout koneksi WiFi
+#define AP_RETRY_MS     300000UL  // mode AP: restart setelah 5 menit tanpa klien
+#define GMT_WIB         (7 * 3600)
 
 // ── Alamat EEPROM ──────────────────────────────────────────
-#define ADDR_TIMEOUT   0    // unsigned long (4 byte)
-#define ADDR_MONITOR   10   // bool          (1 byte)
-#define ADDR_SSID      20   // char[33]      (32 char + null)
-#define ADDR_PASS      54   // char[65]      (64 char + null)
-#define ADDR_WIFI_FLAG 120  // magic byte: 0xAB = kredensial tersimpan
+#define ADDR_TIMEOUT    0    // unsigned long (4 byte)
+#define ADDR_MONITOR    10   // bool          (1 byte)
+#define ADDR_MAXRESTART 12   // uint8_t       (1 byte), 0 = tanpa batas
+#define ADDR_GRACE      13   // uint8_t       (1 byte), menit
+#define ADDR_SSID       20   // char[33]      (32 char + null)
+#define ADDR_PASS       54   // char[65]      (64 char + null)
+#define ADDR_WIFI_FLAG  120  // magic byte: 0xAB = kredensial tersimpan
 // ──────────────────────────────────────────────────────────
 
 ESP8266WebServer server(80);
@@ -22,6 +27,15 @@ unsigned long lastHitMillis  = 0;
 unsigned long timeoutMinutes = 1;
 bool monitoringEnabled       = true;
 bool apMode                  = false;   // true = sedang di mode hotspot
+
+uint8_t maxRestart   = 3;      // batas restart otomatis berturut-turut (0 = tanpa batas)
+uint8_t restartCount = 0;      // direset saat server HIT lagi
+bool    limitReached = false;
+
+uint8_t graceMinutes = 2;      // tambahan waktu booting server setelah restart
+bool    inGrace      = true;   // true = sedang menunggu server booting
+bool    wifiLost     = false;
+unsigned long apIdleSince = 0;
 
 String logs[MAX_LOGS];
 int    logIndex = 0;
@@ -55,12 +69,40 @@ void addLog(String msg) {
   }
 }
 
+// Hari + jam WIB. Kalau NTP belum sinkron, tampilkan lama Wemos hidup.
 String getTime() {
+  time_t now = time(nullptr);
+  if (now > 1600000000) {
+    const char* hari[] = {"Minggu", "Senin", "Selasa", "Rabu",
+                          "Kamis", "Jumat", "Sabtu"};
+    struct tm* t = localtime(&now);
+    char w[32];
+    snprintf(w, sizeof(w), "%s, %02d:%02d:%02d",
+             hari[t->tm_wday], t->tm_hour, t->tm_min, t->tm_sec);
+    return String(w);
+  }
   unsigned long s = millis() / 1000;
   int h = s / 3600, m = (s / 60) % 60, sec = s % 60;
   char buf[32];
   sprintf(buf, "%02d:%02d:%02d", h, m, sec);
-  return String(buf);
+  return "Uptime " + String(buf);
+}
+
+void resetRestartCounter() {
+  restartCount = 0;
+  limitReached = false;
+}
+
+void pulseRelay() {
+  digitalWrite(RELAY_PIN, HIGH);
+  delay(3000);
+  digitalWrite(RELAY_PIN, LOW);
+}
+
+// Mulai hitung timeout dari awal, ditambah waktu booting
+void startGrace() {
+  inGrace       = true;
+  lastHitMillis = millis();
 }
 
 // ══════════════════════════════════════════════════════════
@@ -70,15 +112,25 @@ String getTime() {
 void saveConfig() {
   EEPROM.put(ADDR_TIMEOUT, timeoutMinutes);
   EEPROM.put(ADDR_MONITOR, monitoringEnabled);
+  EEPROM.put(ADDR_MAXRESTART, maxRestart);
+  EEPROM.put(ADDR_GRACE, graceMinutes);
   EEPROM.commit();
 }
 
 void loadConfig() {
   EEPROM.get(ADDR_TIMEOUT, timeoutMinutes);
   EEPROM.get(ADDR_MONITOR, monitoringEnabled);
+  EEPROM.get(ADDR_MAXRESTART, maxRestart);
+  EEPROM.get(ADDR_GRACE, graceMinutes);
+  if (graceMinutes > 10) graceMinutes = 2;  // belum pernah ditulis
   if (timeoutMinutes == 0 || timeoutMinutes > 60) {
     timeoutMinutes    = 1;
     monitoringEnabled = true;
+    maxRestart        = 3;
+    saveConfig();
+  }
+  if (maxRestart > 10) {   // alamat belum pernah ditulis (0xFF)
+    maxRestart = 3;
     saveConfig();
   }
 }
@@ -102,7 +154,7 @@ void loadWiFiCredentials() {
 
   // Fallback ke default jika SSID kosong / corrupt
   if (strlen(wifiSSID) == 0) {
-    strncpy(wifiSSID,     "AP DEPAN",  sizeof(wifiSSID));
+    strncpy(wifiSSID,     "AP RUMAH",  sizeof(wifiSSID));
     strncpy(wifiPassword, "rotibakar", sizeof(wifiPassword));
   }
 }
@@ -208,6 +260,7 @@ input[type=text],input[type=password]{width:100%;padding:10px;margin-top:10px;
   border-radius:8px;border:none;background:#0f172a;color:#fff;
   box-sizing:border-box;font-size:14px}
 button{background:#22c55e;color:#000;font-weight:bold}
+label{display:block;margin-top:10px}
 .toggle{display:flex;justify-content:space-between;margin-top:10px}
 .info{margin-top:10px;font-size:14px;color:#cbd5e1}
 .logbox{background:#020617;margin-top:15px;height:160px;overflow-y:auto;
@@ -233,6 +286,7 @@ hr{border:none;border-top:1px solid #334155;margin:16px 0}
   </div>
 
   <div class="info">Last Hit : <span id="lastHit">-</span></div>
+  <div class="info">Auto Restart : <span id="count">-</span></div>
 
   <label>Timeout (menit)</label>
   <select id="timeout">
@@ -243,12 +297,32 @@ hr{border:none;border-top:1px solid #334155;margin:16px 0}
     <option value="10">10</option>
   </select>
 
+  <label>Max Restart</label>
+  <select id="maxrestart">
+    <option value="1">1 kali</option>
+    <option value="2">2 kali</option>
+    <option value="3">3 kali</option>
+    <option value="5">5 kali</option>
+    <option value="10">10 kali</option>
+    <option value="0">Tanpa batas</option>
+  </select>
+
+  <label>Waktu Booting Server</label>
+  <select id="grace">
+    <option value="0">Tidak ada</option>
+    <option value="1">1 menit</option>
+    <option value="2">2 menit</option>
+    <option value="3">3 menit</option>
+    <option value="5">5 menit</option>
+  </select>
+
   <div class="toggle">
     <span>Monitoring</span>
     <input type="checkbox" id="monitor">
   </div>
 
   <button onclick="save()">&#128190; Simpan</button>
+  <button class="btn-warn" onclick="resetCount()">Reset Hitungan Restart</button>
 
   <div class="logbox" id="logbox"></div>
 
@@ -261,15 +335,23 @@ hr{border:none;border-top:1px solid #334155;margin:16px 0}
 
 </div>
 <script>
-document.getElementById('timeout').value   = %TIMEOUT%;
-document.getElementById('monitor').checked = %MONITOR%;
+document.getElementById('timeout').value    = %TIMEOUT%;
+document.getElementById('maxrestart').value = %MAXRESTART%;
+document.getElementById('monitor').checked  = %MONITOR%;
+document.getElementById('grace').value      = %GRACE%;
 
 function save(){
   var t=document.getElementById('timeout').value;
+  var x=document.getElementById('maxrestart').value;
   var m=document.getElementById('monitor').checked?1:0;
-  fetch('/save?timeout='+t+'&monitor='+m)
+  var g=document.getElementById('grace').value;
+  fetch('/save?timeout='+t+'&monitor='+m+'&maxrestart='+x+'&grace='+g)
     .then(function(r){return r.text();})
     .then(function(){alert('Setting berhasil disimpan');});
+}
+
+function resetCount(){
+  fetch('/resetcount').then(function(r){return r.text();}).then(function(d){alert(d);});
 }
 
 function restartServer(){
@@ -291,6 +373,12 @@ function updateLastHit(){
   fetch('/status').then(function(r){return r.json();}).then(function(d){
     var min=Math.floor(d.last/60),sec=d.last%60;
     document.getElementById('lastHit').innerText=min+' menit '+sec+' detik';
+    var c=d.count+' / '+(d.max==0?'tanpa batas':d.max);
+    if(d.limit)c+=' (BATAS TERCAPAI)';
+    else if(d.grace)c+=' (menunggu booting)';
+    var el=document.getElementById('count');
+    el.innerText=c;
+    el.style.color=d.limit?'#ef4444':'';
   });
 }
 
@@ -313,6 +401,8 @@ updateLogs();
 )rawliteral";
 
   html.replace("%TIMEOUT%", String(timeoutMinutes));
+  html.replace("%MAXRESTART%", String(maxRestart));
+  html.replace("%GRACE%", String(graceMinutes));
   html.replace("%MONITOR%", monitoringEnabled ? "true" : "false");
   return html;
 }
@@ -327,28 +417,46 @@ void handleAPRoot() { server.send(200, "text/html", apPage());  }
 void handleSave() {
   timeoutMinutes    = server.arg("timeout").toInt();
   monitoringEnabled = server.arg("monitor") == "1";
+  maxRestart        = constrain(server.arg("maxrestart").toInt(), 0, 10);
+  graceMinutes      = constrain(server.arg("grace").toInt(), 0, 10);
   saveConfig();
+  resetRestartCounter();
+  startGrace();  // hitung ulang agar tidak langsung restart
   addLog(getTime() + " [CFG] - Konfigurasi disimpan");
   server.send(200, "text/plain", "OK");
 }
 
 void handleHit() {
   lastHitMillis = millis();
+  inGrace       = false;  // server sudah hidup
+  if (restartCount > 0) addLog(getTime() + " [INFO] - Server pulih, hitungan restart direset");
+  resetRestartCounter();
   addLog(getTime() + " [INFO] - Server melakukan HIT API");
   server.send(200, "text/plain", "HIT OK");
 }
 
+void handleResetCount() {
+  resetRestartCounter();
+  startGrace();
+  addLog(getTime() + " [MANUAL] - Hitungan restart direset");
+  server.send(200, "text/plain", "Hitungan restart direset");
+}
+
 void handleRestart() {
   addLog(getTime() + " [MANUAL] - Restart via Web");
-  digitalWrite(RELAY_PIN, HIGH);
-  delay(3000);
-  digitalWrite(RELAY_PIN, LOW);
+  pulseRelay();
+  startGrace();  // beri waktu server untuk booting
   server.send(200, "text/plain", "Server direstart");
 }
 
 void handleStatus() {
   unsigned long diff = (millis() - lastHitMillis) / 1000;
-  server.send(200, "application/json", "{\"last\":" + String(diff) + "}");
+  String json = "{\"last\":" + String(diff) +
+                ",\"count\":" + String(restartCount) +
+                ",\"max\":" + String(maxRestart) +
+                ",\"limit\":" + (limitReached ? "true" : "false") +
+                ",\"grace\":" + (inGrace ? "true" : "false") + "}";
+  server.send(200, "application/json", json);
 }
 
 void handleLogs() {
@@ -435,15 +543,20 @@ void setup() {
     Serial.printf("\n[SYS] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
     addLog(getTime() + " [SYS] - WiFi OK: " + WiFi.localIP().toString());
 
+    configTime(GMT_WIB, 0, "id.pool.ntp.org", "pool.ntp.org", "time.google.com");
+    unsigned long t0 = millis();
+    while (time(nullptr) < 1600000000 && millis() - t0 < 5000) delay(100);
+
     setupOTA();
 
-    server.on("/",        handleRoot);
-    server.on("/save",    handleSave);
-    server.on("/hit",     handleHit);
-    server.on("/status",  handleStatus);
-    server.on("/logs",    handleLogs);
-    server.on("/restart", handleRestart);
-    server.on("/setwifi", handleSetWiFi);  // ganti WiFi dari dashboard
+    server.on("/",           handleRoot);
+    server.on("/save",       handleSave);
+    server.on("/hit",        handleHit);
+    server.on("/status",     handleStatus);
+    server.on("/logs",       handleLogs);
+    server.on("/restart",    handleRestart);
+    server.on("/resetcount", handleResetCount);
+    server.on("/setwifi",    handleSetWiFi);  // ganti WiFi dari dashboard
 
   } else {
     // ── Mode AP: WiFi gagal dalam 30 detik ───────────────
@@ -458,25 +571,49 @@ void setup() {
 
   server.begin();
   lastHitMillis = millis();
+  apIdleSince   = millis();
   addLog(getTime() + " [SYS] - Watchdog started" + (apMode ? " [AP MODE]" : ""));
 }
 
 void loop() {
   server.handleClient();
 
-  if (!apMode) {
-    ArduinoOTA.handle();  // selalu handle OTA di mode normal
+  if (apMode) {
+    // Coba WiFi lagi (restart) kalau 5 menit tidak ada yang memakai hotspot
+    if (WiFi.softAPgetStationNum() > 0) apIdleSince = millis();
+    if (millis() - apIdleSince > AP_RETRY_MS) ESP.restart();
+    return;
+  }
 
-    if (monitoringEnabled) {
-      unsigned long now       = millis();
-      unsigned long timeoutMs = timeoutMinutes * 60000UL;
-      if (now - lastHitMillis > timeoutMs) {
-        addLog(getTime() + " [WARN] - Timeout, relay restart");
-        digitalWrite(RELAY_PIN, HIGH);
-        delay(3000);
-        digitalWrite(RELAY_PIN, LOW);
-        lastHitMillis = millis();
-      }
+  ArduinoOTA.handle();  // selalu handle OTA di mode normal
+
+  // WiFi putus: jangan restart server, HIT memang tidak bisa masuk
+  if (WiFi.status() != WL_CONNECTED) {
+    if (!wifiLost) {
+      wifiLost = true;
+      addLog(getTime() + " [WIFI] - Koneksi putus, monitoring dijeda");
     }
+    return;
+  }
+  if (wifiLost) {
+    wifiLost = false;
+    startGrace();
+    addLog(getTime() + " [WIFI] - Tersambung lagi, monitoring lanjut");
+  }
+
+  if (!monitoringEnabled) return;
+
+  unsigned long limitMs = timeoutMinutes * 60000UL;
+  if (inGrace) limitMs += graceMinutes * 60000UL;
+  if (millis() - lastHitMillis <= limitMs) return;
+
+  if (maxRestart == 0 || restartCount < maxRestart) {
+    if (restartCount < 255) restartCount++;
+    addLog(getTime() + " [WARN] - Timeout, relay restart ke-" + String(restartCount));
+    pulseRelay();
+    startGrace();
+  } else if (!limitReached) {
+    limitReached = true;
+    addLog(getTime() + " [ERROR] - Batas restart tercapai, auto restart berhenti");
   }
 }
