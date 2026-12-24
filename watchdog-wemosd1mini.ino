@@ -5,6 +5,7 @@
 #include <time.h>
 
 #define RELAY_PIN       D1
+#define LED_PIN         LED_BUILTIN  // D4, menyala saat LOW
 #define EEPROM_SIZE     200
 #define MAX_LOGS        80
 #define WIFI_TIMEOUT_MS 30000  // 30 detik timeout koneksi WiFi
@@ -61,6 +62,7 @@ IPAddress   apIP(192, 168, 4, 1);
 // ══════════════════════════════════════════════════════════
 
 void addLog(String msg) {
+  Serial.println(msg);  // tampilkan juga di Serial Monitor
   if (logIndex < MAX_LOGS) {
     logs[logIndex++] = msg;
   } else {
@@ -166,6 +168,7 @@ void loadWiFiCredentials() {
 bool tryConnectWiFi() {
   Serial.printf("\nMenghubungkan ke SSID: %s\n", wifiSSID);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);  // agar selalu merespons ping/ARP
   WiFi.config(local_IP, gateway, subnet, dns1, dns2);
   WiFi.begin(wifiSSID, wifiPassword);
 
@@ -525,6 +528,45 @@ void setupOTA() {
 }
 
 // ══════════════════════════════════════════════════════════
+//  LED
+// ══════════════════════════════════════════════════════════
+
+// Menyala selama onMs di awal setiap periodMs (tanpa delay)
+void blinkLed(unsigned long onMs, unsigned long periodMs) {
+  digitalWrite(LED_PIN, (millis() % periodMs) < onMs ? LOW : HIGH);
+}
+
+void updateLed() {
+  if (apMode || WiFi.status() != WL_CONNECTED) blinkLed(100, 200);    // cepat
+  else if (limitReached)                       digitalWrite(LED_PIN, LOW);  // nyala terus
+  else if (inGrace && monitoringEnabled)       blinkLed(500, 1000);   // pelan
+  else                                         blinkLed(100, 3000);   // normal
+}
+
+// ══════════════════════════════════════════════════════════
+//  SERIAL DEBUG
+// ══════════════════════════════════════════════════════════
+
+// Cetak status tiap 10 detik
+void printStatus() {
+  static unsigned long lastPrint = 0;
+  if (millis() - lastPrint < 10000) return;
+  lastPrint = millis();
+
+  if (apMode) {
+    Serial.printf("[STATUS] Mode AP | klien: %d\n", WiFi.softAPgetStationNum());
+    return;
+  }
+  Serial.printf("[STATUS] WiFi: %s | RSSI: %d dBm | Last hit: %lu dtk | Restart: %u/%u | Monitoring: %s%s\n",
+                WiFi.status() == WL_CONNECTED ? "OK" : "PUTUS",
+                (int)WiFi.RSSI(),
+                (millis() - lastHitMillis) / 1000,
+                restartCount, maxRestart,
+                monitoringEnabled ? "ON" : "OFF",
+                inGrace ? " | menunggu booting" : "");
+}
+
+// ══════════════════════════════════════════════════════════
 //  SETUP & LOOP
 // ══════════════════════════════════════════════════════════
 
@@ -532,6 +574,8 @@ void setup() {
   Serial.begin(9600);
   EEPROM.begin(EEPROM_SIZE);
 
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, HIGH);  // mati
   pinMode(RELAY_PIN, OUTPUT);
   digitalWrite(RELAY_PIN, LOW);
 
@@ -577,6 +621,8 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  updateLed();
+  printStatus();
 
   if (apMode) {
     // Coba WiFi lagi (restart) kalau 5 menit tidak ada yang memakai hotspot
